@@ -373,13 +373,6 @@ async fn setup_delta_volume_luks2(
     delta_config: &crate::config::DeltaConfig,
     delta_location: DeltaLocation,
 ) -> Result<(bool, IntegrityType)> {
-    tracing::info!("Fetching passphrase for delta volume");
-    let provider = delta_config.encrypt.key_provider.clone().into_provider();
-    let passphrase = provider
-        .get_key()
-        .await
-        .context("Failed to get passphrase")?;
-
     let integrity = if delta_config.integrity {
         IntegrityType::Journal // Select Journal mode since it is persistent storage
     } else {
@@ -388,25 +381,46 @@ async fn setup_delta_volume_luks2(
 
     let delta_logical_volume_dev = Path::new(DELTA_LOGICAL_VOLUME);
 
-    let recreate = if matches!(provider.volume_type(), VolumeType::Temporary) {
-        tracing::info!("Key provider is temporary, will recreate delta volume content");
-        true
-    } else if !cryptpilot::fs::luks2::is_initialized(delta_logical_volume_dev).await? {
-        tracing::info!("Delta volume is not initialized, will create new content");
-        true
-    } else if matches!(delta_location, DeltaLocation::Disk) {
-        tracing::info!("Overlay type is disk (non-persistent), will recreate delta volume content");
-        true
+    let (passphrase, recreate) = if delta_config.encrypt.key_provider.is_otp() {
+        tracing::info!("Key provider is OTP, will recreate delta volume content");
+        tracing::info!("Creating LUKS2 on delta volume with generated OTP");
+        let passphrase =
+            cryptpilot::fs::luks2::format_otp(delta_logical_volume_dev, integrity).await?;
+        (passphrase, true)
     } else {
-        tracing::info!("Delta volume is initialized and overlay type is persistent, will reuse existing content");
-        false
-    };
+        let provider = delta_config.encrypt.key_provider.clone().into_provider();
 
-    if recreate {
-        // Create a LUKS volume on it
-        tracing::info!("Creating LUKS2 on delta volume");
-        cryptpilot::fs::luks2::format(delta_logical_volume_dev, &passphrase, integrity).await?;
-    }
+        tracing::info!("Fetching passphrase for delta volume");
+        let passphrase = provider
+            .get_key()
+            .await
+            .context("Failed to get passphrase")?;
+
+        let recreate = if matches!(provider.volume_type(), VolumeType::Temporary) {
+            tracing::info!("Key provider is temporary, will recreate delta volume content");
+            true
+        } else if !cryptpilot::fs::luks2::is_initialized(delta_logical_volume_dev).await? {
+            tracing::info!("Delta volume is not initialized, will create new content");
+            true
+        } else if matches!(delta_location, DeltaLocation::Disk) {
+            tracing::info!(
+                "Overlay type is disk (non-persistent), will recreate delta volume content"
+            );
+            true
+        } else {
+            tracing::info!(
+                "Delta volume is initialized and overlay type is persistent, will reuse existing content"
+            );
+            false
+        };
+
+        if recreate {
+            // Create a LUKS volume on it
+            tracing::info!("Creating LUKS2 on delta volume");
+            cryptpilot::fs::luks2::format(delta_logical_volume_dev, &passphrase, integrity).await?;
+        }
+        (passphrase, recreate)
+    };
 
     // TODO: support change size of the LUKS2 volume and inner ext4 file system
     tracing::info!("Opening delta volume");

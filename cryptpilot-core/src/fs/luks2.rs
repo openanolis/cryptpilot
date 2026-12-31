@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use libcryptsetup_rs::{
     consts::{
-        flags::{CryptActivate, CryptDeactivate, CryptVolumeKey},
-        vals::{CryptDebugLevel, EncryptionFormat},
+        flags::{CryptActivate, CryptDeactivate, CryptPbkdf, CryptVolumeKey},
+        vals::{CryptDebugLevel, CryptKdf, EncryptionFormat},
     },
-    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref,
+    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref, CryptPbkdfType, LibcryptErr,
 };
 use rand::{distributions::Alphanumeric, Rng as _};
 use tokio::fs::OpenOptions;
@@ -21,6 +21,30 @@ const LUKS2_VOLUME_KEY_SIZE_BIT_WITHOUT_INTEGRITY: usize = 512;
 const LUKS2_SECTOR_SIZE: u32 = 4096;
 const LUKS2_SUBSYSTEM_NAME: &str = "cryptpilot";
 const LUKS2_SUBSYSTEM_INITIALIZING: &str = "cryptpilot-initializing";
+const LUKS2_OTP_PBKDF_HASH: &str = "sha256";
+const LUKS2_OTP_PBKDF_ITERATIONS: u32 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PbkdfPolicy {
+    /// Use libcryptsetup's compiled-in default PBKDF and auto-benchmarking.
+    Default,
+    /// Use PBKDF2-HMAC-SHA256 with the minimum iteration count (1000) and no
+    /// benchmark. Only for freshly generated 256-bit OTP secrets created inside
+    /// [`format_otp`].
+    OtpFast,
+}
+
+fn otp_pbkdf_type() -> CryptPbkdfType {
+    CryptPbkdfType {
+        type_: CryptKdf::Pbkdf2,
+        hash: LUKS2_OTP_PBKDF_HASH.to_owned(),
+        time_ms: 0,
+        iterations: LUKS2_OTP_PBKDF_ITERATIONS,
+        max_memory_kb: 0,
+        parallel_threads: 0,
+        flags: CryptPbkdf::NO_BENCHMARK,
+    }
+}
 
 /// Represents the initialization state of a LUKS2 volume managed by cryptpilot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +119,32 @@ async fn get_luks2_subsystem(dev: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Format a LUKS2 volume with a caller-supplied passphrase using libcryptsetup's
+/// default PBKDF policy.
 pub async fn format(dev: &Path, passphrase: &Passphrase, integrity: IntegrityType) -> Result<()> {
+    format_with_pbkdf(dev, passphrase, integrity, PbkdfPolicy::Default).await
+}
+
+/// Format a LUKS2 volume with a freshly generated 256-bit random OTP passphrase
+/// using PBKDF2-HMAC-SHA256 (`1000` iterations, no benchmark) and return the
+/// generated passphrase for immediate activation.
+///
+/// Because the secret is generated internally from OS randomness rather than
+/// supplied by a caller, skipping password-stretching calibration avoids
+/// multi-second latency and transient Argon2 memory spikes without weakening
+/// cryptographic strength.
+pub async fn format_otp(dev: &Path, integrity: IntegrityType) -> Result<Passphrase> {
+    let passphrase = Passphrase::try_random()?;
+    format_with_pbkdf(dev, &passphrase, integrity, PbkdfPolicy::OtpFast).await?;
+    Ok(passphrase)
+}
+
+async fn format_with_pbkdf(
+    dev: &Path,
+    passphrase: &Passphrase,
+    integrity: IntegrityType,
+    pbkdf_policy: PbkdfPolicy,
+) -> Result<()> {
     let passphrase = passphrase.to_owned();
     let verbose = get_verbose().await;
 
@@ -108,9 +157,14 @@ pub async fn format(dev: &Path, passphrase: &Passphrase, integrity: IntegrityTyp
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::None);
         }
 
+        let pbkdf = match pbkdf_policy {
+            PbkdfPolicy::Default => None,
+            PbkdfPolicy::OtpFast => Some(otp_pbkdf_type()),
+        };
+
         let mut params = CryptParamsLuks2 {
             integrity: None,
-            pbkdf: None,
+            pbkdf,
             integrity_params: None,
             data_alignment: 0,
             data_device: None,
@@ -225,6 +279,10 @@ pub async fn check_passphrase(dev: &Path, passphrase: &Passphrase) -> Result<(),
     Ok(())
 }
 
+fn is_eperm(err: &LibcryptErr) -> bool {
+    matches!(err, LibcryptErr::IOError(io_err) if io_err.raw_os_error() == Some(libc::EPERM))
+}
+
 pub async fn open_with_check_passphrase(
     volume: &str,
     dev: &Path,
@@ -239,13 +297,9 @@ pub async fn open_with_check_passphrase(
 
     let passphrase = passphrase.to_owned();
     let verbose = get_verbose().await;
-
-    crate::fs::luks2::check_passphrase(dev, &passphrase)
-        .await
-        .with_context(||format!("Passphrase verification failed for volume {}: the passphrase is likely incorrect. Please check your passphrase configuration.", volume))?;
-
     let device_path = PathBuf::from(&dev);
     let volume_name = volume.to_owned();
+
     tokio::task::spawn_blocking(move || {
         if verbose {
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::All);
@@ -253,25 +307,65 @@ pub async fn open_with_check_passphrase(
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::None);
         }
 
-        let mut device = CryptInit::init(&device_path)?;
+        let mut device = CryptInit::init(&device_path)
+            .with_context(|| format!("Failed to setup mapping for volume {volume_name}"))?;
 
         device
             .context_handle()
-            .load::<()>(Some(EncryptionFormat::Luks2), None)?;
-        device.activate_handle().activate_by_passphrase(
+            .load::<()>(Some(EncryptionFormat::Luks2), None)
+            .with_context(|| format!("Failed to setup mapping for volume {volume_name}"))?;
+
+        let activate_flags = match integrity {
+            IntegrityType::None | IntegrityType::Journal => CryptActivate::empty(),
+            IntegrityType::NoJournal => CryptActivate::empty() | CryptActivate::NO_JOURNAL,
+        };
+
+        let Err(err) = device.activate_handle().activate_by_passphrase(
             Some(&volume_name),
             None,
             passphrase.as_bytes(),
-            match integrity {
-                IntegrityType::None | IntegrityType::Journal => CryptActivate::empty(),
-                IntegrityType::NoJournal => CryptActivate::empty() | CryptActivate::NO_JOURNAL,
-            },
-        )?;
+            activate_flags,
+        ) else {
+            return Ok(());
+        };
 
-        Ok::<_, anyhow::Error>(())
+        // Only run a diagnostic nameless passphrase check on EPERM so the happy
+        // path performs a single activation call while preserving a clear
+        // passphrase diagnostic when unlock fails due to wrong credentials.
+        // Note: on older libcryptsetup versions (< 2.7.3), multi-keyslot volumes
+        // where an unusable trailing keyslot follows a failed attempt can
+        // surface ENOENT instead of EPERM; leaving ENOENT on the mapping error
+        // path avoids falsely blaming the passphrase when no usable keyslot
+        // exists.
+        if is_eperm(&err) {
+            match device.activate_handle().activate_by_passphrase(
+                None,
+                None,
+                passphrase.as_bytes(),
+                CryptActivate::empty(),
+            ) {
+                Err(check_err) if is_eperm(&check_err) => {
+                    return Err(anyhow::Error::new(check_err).context(format!(
+                        "Passphrase verification failed for volume {volume_name}: the passphrase is likely incorrect. Please check your passphrase configuration."
+                    )));
+                }
+                Err(check_err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "Failed to setup mapping for volume {volume_name} (passphrase diagnostic also failed: {check_err})"
+                    )));
+                }
+                Ok(_) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "Failed to setup mapping for volume {volume_name} (passphrase was verified)"
+                    )));
+                }
+            }
+        }
+
+        Err(anyhow::Error::new(err)
+            .context(format!("Failed to setup mapping for volume {volume_name}")))
     })
-    .await?
-    .with_context(|| format!("Failed to setup mapping for volume {volume}"))?;
+    .await??;
 
     Ok(())
 }
@@ -401,5 +495,28 @@ mod tests {
         assert_eq!(LUKS2_SUBSYSTEM_NAME, "cryptpilot");
         assert_eq!(LUKS2_SUBSYSTEM_INITIALIZING, "cryptpilot-initializing");
         assert_ne!(LUKS2_SUBSYSTEM_NAME, LUKS2_SUBSYSTEM_INITIALIZING);
+    }
+
+    #[test]
+    fn test_otp_pbkdf_type_parameters() {
+        let pbkdf = otp_pbkdf_type();
+        assert_eq!(pbkdf.type_, CryptKdf::Pbkdf2);
+        assert_eq!(pbkdf.hash, "sha256");
+        assert_eq!(pbkdf.time_ms, 0);
+        assert_eq!(pbkdf.iterations, 1000);
+        assert_eq!(pbkdf.max_memory_kb, 0);
+        assert_eq!(pbkdf.parallel_threads, 0);
+        assert_eq!(pbkdf.flags.bits(), CryptPbkdf::NO_BENCHMARK.bits());
+    }
+
+    #[test]
+    fn test_is_eperm() {
+        let eperm = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EPERM));
+        let eexist = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EEXIST));
+        let einval = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EINVAL));
+        assert!(is_eperm(&eperm));
+        assert!(!is_eperm(&eexist));
+        assert!(!is_eperm(&einval));
+        assert!(!is_eperm(&LibcryptErr::InvalidConversion));
     }
 }

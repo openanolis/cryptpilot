@@ -1025,6 +1025,7 @@ dependencies = [
  "dialoguer",
  "documented",
  "lazy_static",
+ "libcryptsetup-rs",
  "rand 0.8.8",
  "rstest",
  "rstest_reuse",

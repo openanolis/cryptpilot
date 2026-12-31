@@ -36,6 +36,18 @@ pub enum KeyProviderConfig {
     Exec(crate::provider::exec::ExecConfig),
 }
 
+impl KeyProviderConfig {
+    /// Returns `true` when this configuration uses the built-in OTP provider
+    /// that generates a fresh high-entropy random secret on every volume open.
+    pub fn is_otp(&self) -> bool {
+        #[cfg(feature = "provider-otp")]
+        if matches!(self, Self::Otp(_)) {
+            return true;
+        }
+        false
+    }
+}
+
 pub struct BoxedKeyProvider(Box<dyn KeyProvider + Send + Sync + 'static>);
 
 #[async_trait::async_trait]
@@ -76,5 +88,26 @@ impl IntoProvider for KeyProviderConfig {
                 options: exec_config,
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_otp() {
+        #[cfg(feature = "provider-otp")]
+        assert!(KeyProviderConfig::Otp(crate::provider::otp::OtpConfig {}).is_otp());
+
+        #[cfg(feature = "provider-exec")]
+        assert!(!KeyProviderConfig::Exec(crate::provider::exec::ExecConfig {
+            command: "echo".to_owned(),
+            args: vec!["-n".to_owned(), "secret".to_owned()],
+        })
+        .is_otp());
+
+        #[cfg(feature = "provider-tpm2")]
+        assert!(!KeyProviderConfig::Tpm2(crate::provider::tpm2::Tpm2Config {}).is_otp());
     }
 }

@@ -175,7 +175,7 @@ Before resizing an ext4 filesystem, the service clears its read-only feature and
 delta_lv → dm-crypt → dm-integrity(optional) → decrypted delta volume block device
 ```
 
-After the delta logical volume is created or expanded, the service obtains the passphrase for the delta volume, determines whether reinitialization is needed, formats the LUKS2 volume, and obtains the decrypted delta volume block device. The decrypted delta volume block device will be used to carry the difference layer data. The system supports two difference layer implementation mechanisms, selected through the `delta_backend` configuration, with dm-snapshot as the default.
+After the delta logical volume is created or expanded, the service prepares its LUKS2 encryption and opens the decrypted delta volume block device: with the `otp` key provider, it generates a fresh 256-bit random passphrase and formats the LUKS2 volume on every boot using PBKDF2-HMAC-SHA256 (`1000` iterations, no benchmark); with other key providers, it fetches the passphrase first, determines whether reinitialization is needed, and formats the LUKS2 volume with default PBKDF settings when recreating. The decrypted delta volume block device will be used to carry the difference layer data. The system supports two difference layer implementation mechanisms, selected through the `delta_backend` configuration, with dm-snapshot as the default.
 
 #### 4.1.2 Overlayfs Delta Volume Preparation (When Using Overlayfs Mechanism)
 
@@ -219,7 +219,7 @@ The build process is divided into the following steps:
 **Persistence Strategy**:
 
 - `disk` mode: Reinitialize COW device on each boot, discarding all changes
-- `disk-persist` mode: Retain COW device content, restoring changes after reboot
+- `disk-persist` mode: Retain COW device content across reboots when using a persistent key provider (temporary key providers such as `otp` still recreate the delta volume on each boot)
 
 The dm-snapshot mechanism requires no special handling for container runtime directories; all write operations are completed directly at the block layer.
 
@@ -235,7 +235,7 @@ This service executes after `sysroot.mount`, resolving the conflict between dm-v
 
 When configured with `delta_backend = "overlayfs"`, a file-level overlay mechanism is used. The service uses the directory mounted by the original dm-verity device as the lowerdir for overlayfs.
 
-Writable layer preparation is performed according to the `delta_location` configuration. When configured as `ram`, tmpfs in memory is used as upperdir, with data lost after reboot. When configured as `disk` or `disk-persist`, the overlay directory in the delta volume is used as upperdir, with `disk` mode clearing on each boot while `disk-persist` mode retains data.
+Writable layer preparation is performed according to the `delta_location` configuration. When configured as `ram`, tmpfs in memory is used as upperdir, with data lost after reboot. When configured as `disk` or `disk-persist`, the overlay directory in the delta volume is used as upperdir, with `disk` mode clearing on each boot while `disk-persist` mode retains data when using a persistent key provider (temporary key providers such as `otp` recreate the delta volume on each boot).
 
 Overlayfs mounting combines lowerdir, upperdir, and workdir, mounting the unified view to `/sysroot` to override the original read-only mount. After mounting, read operations are passed through to the dm-verity protected lowerdir, while write operations are redirected to the writable upperdir.
 

@@ -6,7 +6,9 @@ cryptpilot 通过模块化设计支持多种密钥提供者类型。密钥提供
 
 ### OTP：一次性密码
 
-特殊提供者，每次打开时生成随机密码。适用于临时/易失性存储。
+特殊提供者，每次打开时生成具有 256 位熵的随机口令。适用于临时/易失性存储。
+
+对于这类由 cryptpilot 内部生成的 OTP 随机口令，格式化 LUKS2 时使用迭代 `1000` 次的 PBKDF2-HMAC-SHA256（跳过 PBKDF 校准），以避免不必要的初始化耗时和内存开销。其他密钥提供者继续使用 `libcryptsetup` 默认的 LUKS2 PBKDF 策略。
 
 > [!IMPORTANT]
 > OTP 卷每次打开时都会被擦除。数据不会在重启后保留。
@@ -25,7 +27,7 @@ cryptpilot 通过模块化设计支持多种密钥提供者类型。密钥提供
 - 缓存目录
 - 任何易失性数据存储
 
-**支持范围：** 仅 cryptpilot-crypt（FDE 的 rootfs/data 卷不可用）
+**支持范围：** `cryptpilot-crypt` 临时卷和 `cryptpilot-fde` 的 delta 卷。FDE 的 rootfs 加密需要使用持久化密钥提供者；使用 OTP 的 delta 卷每次启动都会丢失原有数据（即使配置了 `delta_location = "disk-persist"`）。
 
 模板：[otp.toml.template](../../dist/etc/volumes/otp.toml.template)
 
