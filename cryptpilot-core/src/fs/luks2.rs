@@ -6,7 +6,7 @@ use libcryptsetup_rs::{
         flags::{CryptActivate, CryptDeactivate, CryptVolumeKey},
         vals::{CryptDebugLevel, EncryptionFormat},
     },
-    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref,
+    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref, LibcryptErr,
 };
 use rand::{distributions::Alphanumeric, Rng as _};
 use tokio::fs::OpenOptions;
@@ -225,6 +225,10 @@ pub async fn check_passphrase(dev: &Path, passphrase: &Passphrase) -> Result<(),
     Ok(())
 }
 
+fn is_eperm(err: &LibcryptErr) -> bool {
+    matches!(err, LibcryptErr::IOError(io_err) if io_err.raw_os_error() == Some(libc::EPERM))
+}
+
 pub async fn open_with_check_passphrase(
     volume: &str,
     dev: &Path,
@@ -239,13 +243,9 @@ pub async fn open_with_check_passphrase(
 
     let passphrase = passphrase.to_owned();
     let verbose = get_verbose().await;
-
-    crate::fs::luks2::check_passphrase(dev, &passphrase)
-        .await
-        .with_context(||format!("Passphrase verification failed for volume {}: the passphrase is likely incorrect. Please check your passphrase configuration.", volume))?;
-
     let device_path = PathBuf::from(&dev);
     let volume_name = volume.to_owned();
+
     tokio::task::spawn_blocking(move || {
         if verbose {
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::All);
@@ -253,25 +253,65 @@ pub async fn open_with_check_passphrase(
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::None);
         }
 
-        let mut device = CryptInit::init(&device_path)?;
+        let mut device = CryptInit::init(&device_path)
+            .with_context(|| format!("Failed to setup mapping for volume {volume_name}"))?;
 
         device
             .context_handle()
-            .load::<()>(Some(EncryptionFormat::Luks2), None)?;
-        device.activate_handle().activate_by_passphrase(
+            .load::<()>(Some(EncryptionFormat::Luks2), None)
+            .with_context(|| format!("Failed to setup mapping for volume {volume_name}"))?;
+
+        let activate_flags = match integrity {
+            IntegrityType::None | IntegrityType::Journal => CryptActivate::empty(),
+            IntegrityType::NoJournal => CryptActivate::empty() | CryptActivate::NO_JOURNAL,
+        };
+
+        let Err(err) = device.activate_handle().activate_by_passphrase(
             Some(&volume_name),
             None,
             passphrase.as_bytes(),
-            match integrity {
-                IntegrityType::None | IntegrityType::Journal => CryptActivate::empty(),
-                IntegrityType::NoJournal => CryptActivate::empty() | CryptActivate::NO_JOURNAL,
-            },
-        )?;
+            activate_flags,
+        ) else {
+            return Ok(());
+        };
 
-        Ok::<_, anyhow::Error>(())
+        // Only run a diagnostic nameless passphrase check on EPERM so the happy
+        // path performs a single activation call while preserving a clear
+        // passphrase diagnostic when unlock fails due to wrong credentials.
+        // Note: on older libcryptsetup versions (< 2.7.3), multi-keyslot volumes
+        // where an unusable trailing keyslot follows a failed attempt can
+        // surface ENOENT instead of EPERM; leaving ENOENT on the mapping error
+        // path avoids falsely blaming the passphrase when no usable keyslot
+        // exists.
+        if is_eperm(&err) {
+            match device.activate_handle().activate_by_passphrase(
+                None,
+                None,
+                passphrase.as_bytes(),
+                CryptActivate::empty(),
+            ) {
+                Err(check_err) if is_eperm(&check_err) => {
+                    return Err(anyhow::Error::new(check_err).context(format!(
+                        "Passphrase verification failed for volume {volume_name}: the passphrase is likely incorrect. Please check your passphrase configuration."
+                    )));
+                }
+                Err(check_err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "Failed to setup mapping for volume {volume_name} (passphrase diagnostic also failed: {check_err})"
+                    )));
+                }
+                Ok(_) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "Failed to setup mapping for volume {volume_name} (passphrase was verified)"
+                    )));
+                }
+            }
+        }
+
+        Err(anyhow::Error::new(err)
+            .context(format!("Failed to setup mapping for volume {volume_name}")))
     })
-    .await?
-    .with_context(|| format!("Failed to setup mapping for volume {volume}"))?;
+    .await??;
 
     Ok(())
 }
@@ -401,5 +441,16 @@ mod tests {
         assert_eq!(LUKS2_SUBSYSTEM_NAME, "cryptpilot");
         assert_eq!(LUKS2_SUBSYSTEM_INITIALIZING, "cryptpilot-initializing");
         assert_ne!(LUKS2_SUBSYSTEM_NAME, LUKS2_SUBSYSTEM_INITIALIZING);
+    }
+
+    #[test]
+    fn test_is_eperm() {
+        let eperm = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EPERM));
+        let eexist = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EEXIST));
+        let einval = LibcryptErr::IOError(std::io::Error::from_raw_os_error(libc::EINVAL));
+        assert!(is_eperm(&eperm));
+        assert!(!is_eperm(&eexist));
+        assert!(!is_eperm(&einval));
+        assert!(!is_eperm(&LibcryptErr::InvalidConversion));
     }
 }
