@@ -79,18 +79,28 @@ async fn temporary_disk_open(
     volume_config: &VolumeConfig,
     key_provider: &impl KeyProvider,
 ) -> Result<()> {
-    let passphrase = key_provider
-        .get_key()
-        .await
-        .context("Failed to get passphrase")?;
-    tracing::info!("The temporary passphrase generated");
-
-    tracing::info!("Formatting {:?} as LUKS2 volume now", volume_config.dev);
     let integrity = match volume_config.extra_config.integrity {
         Some(true) => IntegrityType::NoJournal,
         Some(false) | None => IntegrityType::None,
     };
-    cryptpilot::fs::luks2::format(&volume_config.dev, &passphrase, integrity).await?;
+
+    let passphrase = if volume_config.encrypt.key_provider.is_otp() {
+        tracing::info!(
+            "Formatting {:?} as LUKS2 volume with generated OTP now",
+            volume_config.dev
+        );
+        cryptpilot::fs::luks2::format_otp(&volume_config.dev, integrity).await?
+    } else {
+        let passphrase = key_provider
+            .get_key()
+            .await
+            .context("Failed to get passphrase")?;
+        tracing::info!("The temporary passphrase generated");
+
+        tracing::info!("Formatting {:?} as LUKS2 volume now", volume_config.dev);
+        cryptpilot::fs::luks2::format(&volume_config.dev, &passphrase, integrity).await?;
+        passphrase
+    };
 
     tracing::info!("Setting up mapping for volume {} now", volume_config.volume);
     cryptpilot::fs::luks2::open_with_check_passphrase(

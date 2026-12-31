@@ -6,7 +6,9 @@ cryptpilot supports multiple key provider types through modular design. Key prov
 
 ### OTP: One-Time Password
 
-Special provider that generates a random password on each open. Suitable for temporary/volatile storage.
+Special provider that generates a fresh random passphrase with 256 bits of entropy on each open. Suitable for temporary/volatile storage.
+
+For these internally generated OTP secrets, cryptpilot formats LUKS2 using PBKDF2-HMAC-SHA256 with `1000` iterations (skipping PBKDF calibration) to avoid unnecessary initialization latency and memory overhead. All other key providers retain `libcryptsetup`'s default LUKS2 PBKDF policy.
 
 > [!IMPORTANT]
 > OTP volumes are wiped on each open. Data is NOT persistent across reboots.
@@ -25,7 +27,7 @@ No additional fields required.
 - Cache directories
 - Any volatile data storage
 
-**Supported by:** cryptpilot-crypt only (not available for FDE rootfs/data volumes)
+**Supported by:** `cryptpilot-crypt` temporary volumes and `cryptpilot-fde` delta volumes. FDE rootfs encryption requires a persistent key provider, and an OTP delta volume loses its contents on every boot (even when `delta_location = "disk-persist"`).
 
 Template: [otp.toml.template](../../dist/etc/volumes/otp.toml.template)
 

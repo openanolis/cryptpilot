@@ -176,7 +176,7 @@ delta卷的初始化也在此一阶段完成。服务会先检查delta逻辑卷�
 delta_lv → dm-crypt → dm-integrity(可选) → 解密后的delta卷块设备
 ```
 
-在delta逻辑卷创建或扩容后，服务获取delta卷的passphrase，判断是否需要重新初始化，格式化LUKS2卷，得到解密后的delta卷块设备。解密后的delta卷块设备将用于承载差异层数据。系统支持两种差异层实现机制，通过`delta_backend`配置选择，默认为dm-snapshot。
+在delta逻辑卷创建或扩容后，服务准备其LUKS2加密并打开解密后的delta卷块设备：当使用`otp`密钥提供者时，每次启动都会生成新的256位随机口令并使用迭代`1000`次的PBKDF2-HMAC-SHA256（跳过PBKDF校准）重新格式化LUKS2卷；使用其他密钥提供者时，先获取passphrase，再判断是否需要重新初始化，并在需要重建时使用默认PBKDF策略格式化LUKS2卷。解密后的delta卷块设备将用于承载差异层数据。系统支持两种差异层实现机制，通过`delta_backend`配置选择，默认为dm-snapshot。
 
 #### 3.1.2 overlayfs delta卷准备（当使用overlayfs机制时）
 
@@ -220,7 +220,7 @@ rootfs_lv → [dm-crypt] → dm-verity ──┬─→ dm-linear ──→ dm-sn
 **持久化策略**：
 
 - `disk`模式：每次启动重新初始化COW设备，丢弃所有变更
-- `disk-persist`模式：保留COW设备内容，重启后恢复变更
+- `disk-persist`模式：在使用持久化密钥提供者时保留COW设备内容，重启后恢复变更（若使用`otp`等临时密钥提供者，每次启动仍会重建delta卷）
 
 dm-snapshot机制无需容器运行时目录的特殊处理，所有写入操作直接在块层完成。
 
@@ -236,7 +236,7 @@ dm-snapshot机制无需容器运行时目录的特殊处理，所有写入操作
 
 当配置`delta_backend = "overlayfs"`时，使用文件级覆盖机制。服务将原始dm-verity设备挂载的目录作为overlayfs的lowerdir。
 
-可写层的准备根据配置`delta_location`进行。配置为`ram`时使用内存中的tmpfs作为upperdir，数据在重启后丢失。配置为`disk`或`disk-persist`时使用delta卷中的overlay目录作为upperdir，`disk`模式在每次启动时清空而`disk-persist`模式保留数据。
+可写层的准备根据配置`delta_location`进行。配置为`ram`时使用内存中的tmpfs作为upperdir，数据在重启后丢失。配置为`disk`或`disk-persist`时使用delta卷中的overlay目录作为upperdir，`disk`模式在每次启动时清空，而`disk-persist`模式在使用持久化密钥提供者时保留数据（若使用`otp`等临时密钥提供者，每次启动仍会重建delta卷）。
 
 overlayfs挂载将lowerdir、upperdir和workdir组合，将联合视图挂载到`/sysroot`覆盖原有的只读挂载。挂载后读取操作透传到dm-verity保护的lowerdir，写入操作重定向到可写的upperdir。
 

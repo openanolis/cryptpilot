@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use libcryptsetup_rs::{
     consts::{
-        flags::{CryptActivate, CryptDeactivate, CryptVolumeKey},
-        vals::{CryptDebugLevel, EncryptionFormat},
+        flags::{CryptActivate, CryptDeactivate, CryptPbkdf, CryptVolumeKey},
+        vals::{CryptDebugLevel, CryptKdf, EncryptionFormat},
     },
-    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref, LibcryptErr,
+    CryptInit, CryptParamsLuks2, CryptParamsLuks2Ref, CryptPbkdfType, LibcryptErr,
 };
 use rand::{distributions::Alphanumeric, Rng as _};
 use tokio::fs::OpenOptions;
@@ -21,6 +21,30 @@ const LUKS2_VOLUME_KEY_SIZE_BIT_WITHOUT_INTEGRITY: usize = 512;
 const LUKS2_SECTOR_SIZE: u32 = 4096;
 const LUKS2_SUBSYSTEM_NAME: &str = "cryptpilot";
 const LUKS2_SUBSYSTEM_INITIALIZING: &str = "cryptpilot-initializing";
+const LUKS2_OTP_PBKDF_HASH: &str = "sha256";
+const LUKS2_OTP_PBKDF_ITERATIONS: u32 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PbkdfPolicy {
+    /// Use libcryptsetup's compiled-in default PBKDF and auto-benchmarking.
+    Default,
+    /// Use PBKDF2-HMAC-SHA256 with the minimum iteration count (1000) and no
+    /// benchmark. Only for freshly generated 256-bit OTP secrets created inside
+    /// [`format_otp`].
+    OtpFast,
+}
+
+fn otp_pbkdf_type() -> CryptPbkdfType {
+    CryptPbkdfType {
+        type_: CryptKdf::Pbkdf2,
+        hash: LUKS2_OTP_PBKDF_HASH.to_owned(),
+        time_ms: 0,
+        iterations: LUKS2_OTP_PBKDF_ITERATIONS,
+        max_memory_kb: 0,
+        parallel_threads: 0,
+        flags: CryptPbkdf::NO_BENCHMARK,
+    }
+}
 
 /// Represents the initialization state of a LUKS2 volume managed by cryptpilot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +119,32 @@ async fn get_luks2_subsystem(dev: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Format a LUKS2 volume with a caller-supplied passphrase using libcryptsetup's
+/// default PBKDF policy.
 pub async fn format(dev: &Path, passphrase: &Passphrase, integrity: IntegrityType) -> Result<()> {
+    format_with_pbkdf(dev, passphrase, integrity, PbkdfPolicy::Default).await
+}
+
+/// Format a LUKS2 volume with a freshly generated 256-bit random OTP passphrase
+/// using PBKDF2-HMAC-SHA256 (`1000` iterations, no benchmark) and return the
+/// generated passphrase for immediate activation.
+///
+/// Because the secret is generated internally from OS randomness rather than
+/// supplied by a caller, skipping password-stretching calibration avoids
+/// multi-second latency and transient Argon2 memory spikes without weakening
+/// cryptographic strength.
+pub async fn format_otp(dev: &Path, integrity: IntegrityType) -> Result<Passphrase> {
+    let passphrase = Passphrase::try_random()?;
+    format_with_pbkdf(dev, &passphrase, integrity, PbkdfPolicy::OtpFast).await?;
+    Ok(passphrase)
+}
+
+async fn format_with_pbkdf(
+    dev: &Path,
+    passphrase: &Passphrase,
+    integrity: IntegrityType,
+    pbkdf_policy: PbkdfPolicy,
+) -> Result<()> {
     let passphrase = passphrase.to_owned();
     let verbose = get_verbose().await;
 
@@ -108,9 +157,14 @@ pub async fn format(dev: &Path, passphrase: &Passphrase, integrity: IntegrityTyp
             libcryptsetup_rs::set_debug_level(CryptDebugLevel::None);
         }
 
+        let pbkdf = match pbkdf_policy {
+            PbkdfPolicy::Default => None,
+            PbkdfPolicy::OtpFast => Some(otp_pbkdf_type()),
+        };
+
         let mut params = CryptParamsLuks2 {
             integrity: None,
-            pbkdf: None,
+            pbkdf,
             integrity_params: None,
             data_alignment: 0,
             data_device: None,
@@ -441,6 +495,18 @@ mod tests {
         assert_eq!(LUKS2_SUBSYSTEM_NAME, "cryptpilot");
         assert_eq!(LUKS2_SUBSYSTEM_INITIALIZING, "cryptpilot-initializing");
         assert_ne!(LUKS2_SUBSYSTEM_NAME, LUKS2_SUBSYSTEM_INITIALIZING);
+    }
+
+    #[test]
+    fn test_otp_pbkdf_type_parameters() {
+        let pbkdf = otp_pbkdf_type();
+        assert_eq!(pbkdf.type_, CryptKdf::Pbkdf2);
+        assert_eq!(pbkdf.hash, "sha256");
+        assert_eq!(pbkdf.time_ms, 0);
+        assert_eq!(pbkdf.iterations, 1000);
+        assert_eq!(pbkdf.max_memory_kb, 0);
+        assert_eq!(pbkdf.parallel_threads, 0);
+        assert_eq!(pbkdf.flags.bits(), CryptPbkdf::NO_BENCHMARK.bits());
     }
 
     #[test]

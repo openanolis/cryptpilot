@@ -23,7 +23,7 @@ impl KeyProvider for OtpKeyProvider {
     }
 
     async fn get_key(&self) -> Result<Passphrase> {
-        Ok(Passphrase::random())
+        Passphrase::try_random()
     }
 
     fn volume_type(&self) -> super::VolumeType {

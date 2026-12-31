@@ -1,8 +1,9 @@
 use std::fmt::{Debug, Display};
 
-use rand::RngCore as _;
+use anyhow::Context as _;
+use rand::{rngs::OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const GENERATED_PASSPHRASE_LEN: usize = 64;
 
@@ -14,15 +15,19 @@ impl Passphrase {
         self.0.as_slice()
     }
 
-    pub fn random() -> Self {
-        // TODO: store passphrase with auto clean container
-        let mut passphrase = [0u8; GENERATED_PASSPHRASE_LEN / 2];
-        let mut rng = rand::thread_rng();
-        rng.fill_bytes(&mut passphrase);
-        // Accroding to https://man7.org/linux/man-pages/man8/cryptsetup.8.html, it is highly recommended to select passphrase characters only from 7-bit ASCII.
-        let passphrase = hex::encode(passphrase);
+    pub fn try_random() -> anyhow::Result<Self> {
+        let mut passphrase = Zeroizing::new([0u8; GENERATED_PASSPHRASE_LEN / 2]);
+        OsRng
+            .try_fill_bytes(&mut *passphrase)
+            .context("Failed to generate random passphrase from OS entropy source")?;
+        // According to https://man7.org/linux/man-pages/man8/cryptsetup.8.html, it is highly recommended to select passphrase characters only from 7-bit ASCII.
+        let passphrase = hex::encode(passphrase.as_slice());
 
-        Passphrase::from(passphrase.into_bytes())
+        Ok(Passphrase::from(passphrase.into_bytes()))
+    }
+
+    pub fn random() -> Self {
+        Self::try_random().expect("Failed to generate random passphrase from OS entropy source")
     }
 }
 
@@ -69,5 +74,24 @@ pub enum MakeFsType {
 impl Display for MakeFsType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(serde_variant::to_variant_name(self).unwrap_or("<unknown>"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_random_passphrase_format_and_uniqueness() {
+        let first = Passphrase::try_random().expect("try_random should succeed");
+        let second = Passphrase::random();
+
+        assert_eq!(first.as_bytes().len(), GENERATED_PASSPHRASE_LEN);
+        assert_eq!(second.as_bytes().len(), GENERATED_PASSPHRASE_LEN);
+        assert!(first
+            .as_bytes()
+            .iter()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(first.as_bytes(), second.as_bytes());
     }
 }

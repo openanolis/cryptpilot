@@ -36,6 +36,7 @@ shadow-rs = {workspace = true, features = ["tzdb"]}
 block-devs = {workspace = true}
 cgroups-rs = "0.3.4"
 ctor = "=0.4.1"
+libcryptsetup-rs = {workspace = true}
 rstest = "0.25.0"
 rstest_reuse = "0.7.0"
 serial_test = "3.0"
